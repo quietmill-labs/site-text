@@ -9,7 +9,7 @@ from playwright.async_api import async_playwright
 
 shard, total = int(sys.argv[1]), int(sys.argv[2])
 cfg = json.load(open("in.json"))
-follow, page_rx, label = (re.compile(cfg[k], re.I) for k in ("follow", "page", "label"))
+follow, page_rx, strong, weak = (re.compile(cfg[k], re.I) for k in ("follow", "page", "strong", "weak"))
 clean = lambda t: re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "[email]", re.sub(r"\s+", " ", t or "").strip())
 
 
@@ -29,11 +29,17 @@ async def load(p, url):
     await p.wait_for_timeout(3500)
     text = clean(await p.inner_text("body"))
     raw = await p.eval_on_selector_all("a[href], iframe[src]", "e => e.map(x => [x.innerText || '', x.href || x.src])")
-    links = []
+    links, seen = [], set()
     for t, h in raw:
-        if h.startswith("http") and h not in [x[1] for x in links] and (follow.search(h) or label.search(t)):
-            links.append([clean(t)[:80], h])
-    return r.status if r else 0, p.url, text, links[:80]
+        if h.startswith("http") and h not in seen:
+            seen.add(h)
+            links.append([clean(t)[:60], h[:220]])
+    return r.status if r else 0, p.url, text, links[:160]
+
+
+def score(t, h):
+    path = h.split("//", 1)[-1].partition("/")[2]
+    return 3 * bool(strong.search(t)) + 3 * bool(page_rx.search(h)) + 2 * bool(follow.search(h)) + bool(weak.search(t) or weak.search(path))
 
 
 async def one(ctx, item, sem):
@@ -47,15 +53,24 @@ async def one(ctx, item, sem):
             if s >= 400:
                 return {**r, "err": f"HTTP {s}"}
             meta = await p.eval_on_selector_all("meta[name=description]", "e => e.map(x => x.content)")
-            r.update(final=u, title=(await p.title())[:200], meta=clean(meta[0]) if meta else "", home=text[:4000], links=[h for _, h in links])
-            nxt = next((h for t, h in links if page_rx.search(h) or label.search(t)), None)
-            if nxt:
-                r["page_url"] = nxt
-                if await allowed(ctx, nxt):
-                    s, _, text, more = await load(p, nxt)
-                    r.update(page=text[:9000], page_links=[h for _, h in more], page_err=f"HTTP {s}" if s >= 400 else "")
-                else:
-                    r["page_err"] = "robots"
+            r.update(final=u, title=(await p.title())[:200], meta=clean(meta[0]) if meta else "", home=text[:4000], links=links, pages=[])
+            queue, done = sorted(links, key=lambda x: -score(*x)), {u}
+            while len(r["pages"]) < 3:
+                nxt = next((x for x in queue if score(*x) and x[1] not in done), None)
+                if not nxt:
+                    break
+                done.add(nxt[1])
+                q = {"url": nxt[1], "label": nxt[0], "err": ""}
+                r["pages"].append(q)
+                if not await allowed(ctx, nxt[1]):
+                    q["err"] = "robots"
+                    continue
+                try:
+                    s, f, text, more = await load(p, nxt[1])
+                    q.update(final=f, text=text[:9000], links=more, err=f"HTTP {s}" if s >= 400 else "")
+                    queue = sorted(queue + [x for x in more if score(*x) >= 3], key=lambda x: -score(*x))
+                except Exception as e:
+                    q["err"] = type(e).__name__
         except Exception as e:
             r["err" if "home" not in r else "page_err"] = type(e).__name__
         finally:
@@ -73,7 +88,7 @@ async def main():
         await b.close()
     rows = [r if isinstance(r, dict) else {"key": i["key"], "err": "timeout"} for r, i in zip(rows, items)]
     json.dump(rows, open("out.json", "w"), ensure_ascii=False)
-    print(len(rows), sum(1 for r in rows if not r["err"]), sum(1 for r in rows if r.get("page")))
+    print(len(rows), sum(1 for r in rows if not r["err"]), sum(1 for r in rows if r.get("pages")))
 
 
 asyncio.run(main())
