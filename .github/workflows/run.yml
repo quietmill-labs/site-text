@@ -15,7 +15,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:K -in in.enc -out in.json
-          python3 fetch.py ${{ matrix.shard }} 10
+          python3 -m pip install -q playwright
+          python3 -m playwright install --with-deps chromium > /dev/null
+          python3 browse.py ${{ matrix.shard }} 10
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:K -in out.json -out out.enc
         env:
           K: ${{ secrets.K }}
