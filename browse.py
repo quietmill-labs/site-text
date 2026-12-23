@@ -26,9 +26,20 @@ async def allowed(ctx, url):
 
 async def load(p, url):
     r = await p.goto(url, wait_until="domcontentloaded", timeout=20000)
+    try:
+        await p.wait_for_load_state("networkidle", timeout=12000)
+    except Exception:
+        pass
+    await p.mouse.wheel(0, 6000)
     await p.wait_for_timeout(3500)
-    text = clean(await p.inner_text("body"))
-    raw = await p.eval_on_selector_all("a[href], iframe[src]", "e => e.map(x => [x.innerText || '', x.href || x.src])")
+    parts, raw = [], []
+    for f in p.frames[:8]:
+        try:
+            parts.append(await f.inner_text("body", timeout=4000))
+            raw += await f.eval_on_selector_all("a[href], iframe[src]", "e => e.map(x => [x.innerText || '', x.href || x.src])")
+        except Exception:
+            continue
+    text = clean(" ".join(parts))
     links, seen = [], set()
     for t, h in raw:
         if h.startswith("http") and h not in seen:
@@ -53,7 +64,7 @@ async def one(ctx, item, sem):
             if s >= 400:
                 return {**r, "err": f"HTTP {s}"}
             meta = await p.eval_on_selector_all("meta[name=description]", "e => e.map(x => x.content)")
-            r.update(final=u, title=(await p.title())[:200], meta=clean(meta[0]) if meta else "", home=text[:4000], links=links, pages=[])
+            r.update(final=u, title=(await p.title())[:200], meta=clean(meta[0]) if meta else "", home=text[:9000], links=links, pages=[])
             queue, done = sorted(links, key=lambda x: -score(*x)), {u}
             while len(r["pages"]) < 3:
                 nxt = next((x for x in queue if score(*x) and x[1] not in done), None)
