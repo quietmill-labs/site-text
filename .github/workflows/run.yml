@@ -1,0 +1,26 @@
+name: run
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:K -in in.enc -out in.json
+          python3 fetch.py ${{ matrix.shard }} 10
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:K -in out.json -out out.enc
+        env:
+          K: ${{ secrets.K }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.shard }}
+          path: out.enc
+          retention-days: 1
