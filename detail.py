@@ -23,6 +23,45 @@ LINKS = """() => [...document.querySelectorAll('a[href]')].map(a => {
 })"""
 
 
+SECTIONS = r"""(titles) => {
+  const norm = t => (t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const want = titles.map(norm).filter(Boolean);
+  const own = e => { const t = norm(e.textContent); return t.length < 220 && want.some(w => t === w || (t.startsWith(w) && t.length < w.length + 60)); };
+  let hits = [...document.body.querySelectorAll('*')].filter(e => !/^(script|style|option|title)$/i.test(e.tagName) && e.textContent.length < 400 && own(e));
+  hits = hits.filter(e => ![...e.children].some(own) && !e.closest('nav, header nav, footer'));
+  if (!hits.length) return [];
+  const sig = e => e.tagName + '|' + [...e.classList].filter(c => !/active|open|select|current|\d{3,}/i.test(c)).sort().join('.');
+  const count = {}; hits.forEach(e => count[sig(e)] = (count[sig(e)] || 0) + 1);
+  const best = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
+  let peers = [...document.body.querySelectorAll(best.split('|')[0])].filter(e => sig(e) === best && norm(e.textContent).length > 2 && norm(e.textContent).length < 220);
+  if (!best.split('|')[1]) { const depth = e => { let d = 0; while (e = e.parentElement) d++; return d; }; const ds = new Set(hits.map(depth)); peers = peers.filter(e => ds.has(depth(e))); }
+  let root = peers[0];
+  if (peers.length > 1) while (root && !peers.every(p => root.contains(p))) root = root.parentElement;
+  else while (root.parentElement && root.parentElement !== document.body && root.textContent.length < peers[0].textContent.length + 400) root = root.parentElement;
+  const read = (a, b) => {
+    const r = document.createRange(); r.setStartAfter(a);
+    if (b) r.setEndBefore(b); else r.setEndAfter(root.lastChild || root);
+    const f = r.cloneContents(); f.querySelectorAll('script,style,noscript,svg,template').forEach(x => x.remove());
+    const links = [...f.querySelectorAll('a[href]')].map(x => x.href);
+    f.querySelectorAll('p,div,li,br,h1,h2,h3,h4,h5,h6,tr,section').forEach(x => x.append('\n'));
+    const box = document.createElement('div'); box.append(f);
+    return [box.textContent.replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim(), links.slice(0, 5), box.innerHTML.slice(0, 60000)];
+  };
+  return peers.slice(0, 60).map((p, i) => { const [t, l, h] = read(p, peers[i + 1]); return {label: p.textContent.trim().slice(0, 200), text: t.slice(0, 30000), apply: l, html: h}; });
+}"""
+
+
+async def sections(p, titles):
+    for f in p.frames[:6]:
+        try:
+            got = await asyncio.wait_for(f.evaluate(SECTIONS, titles), 15)
+        except Exception:
+            continue
+        if any(len(x["text"]) >= 400 for x in got):
+            return [{**x, "how": "section", "url": p.url} for x in got if len(x["text"]) >= 400]
+    return []
+
+
 async def allowed(ctx, url):
     p = urllib.parse.urlsplit(url)
     host = f"{p.scheme}://{p.netloc}"
@@ -49,9 +88,9 @@ async def snap(p):
     html, text, links, ld = [], [], [], []
     for f in p.frames[:6]:
         try:
-            h = await f.content()
+            h = await asyncio.wait_for(f.content(), 10)
             text.append(await f.inner_text("body", timeout=4000))
-            links += await f.evaluate(LINKS)
+            links += await asyncio.wait_for(f.evaluate(LINKS), 10)
             ld += KEEP_LD.findall(h)
             html.append(STRIP.sub(" ", h))
         except Exception:
@@ -115,6 +154,9 @@ async def by_click(ctx, url, titles):
                 continue
             s.update(label=t, how="click", grew=len(s["text"]) - len(before), moved=s["url"] != url)
             s.pop("links")
+            cut = [x for x in await sections(p, [t]) if norm(t) in norm(x["label"])]
+            if cut and not s["moved"]:
+                s.update(text=cut[0]["text"], html=cut[0]["html"], grew=len(cut[0]["text"]))
             out.append(s)
         except Exception as e:
             out.append({"label": t, "how": "click", "err": type(e).__name__})
@@ -154,7 +196,15 @@ async def one(b, item, sem):
                 except Exception as e:
                     d["err"] = type(e).__name__
                 await p.wait_for_timeout(600)
-            if not found:
+            if not any(len(x.get("text", "")) >= 700 and x.get("status", 200) < 400 for x in r["roles"]):
+                if p.url != page["url"]:
+                    await p.goto(page["url"], wait_until="domcontentloaded", timeout=30000)
+                    await settle(p, 9000)
+                    await open_all(p)
+                cut = await sections(p, item["titles"])
+                if cut:
+                    r["roles"] = cut
+            if not r["roles"]:
                 seen = norm(page["text"])
                 r["roles"] = await by_click(ctx, page["url"], [t for t in item["titles"] if norm(t) in seen])
         except Exception as e:
@@ -168,7 +218,7 @@ async def main():
     async with async_playwright() as pw:
         b = await pw.chromium.launch()
         sem = asyncio.Semaphore(4)
-        rows = await asyncio.gather(*(asyncio.wait_for(one(b, i, sem), 1200) for i in items), return_exceptions=True)
+        rows = await asyncio.gather(*(asyncio.wait_for(one(b, i, sem), 900) for i in items), return_exceptions=True)
         await b.close()
     rows = [r if isinstance(r, dict) else {"key": i["key"], "err": "timeout", "roles": []} for r, i in zip(rows, items)]
     with gzip.open("out.json", "wt") as f:
